@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+
+#  /███████   /██████   /██████  /██   /██  /██████   /██████  /████████
+# | ██__  ██ /██__  ██ /██__  ██| ██  | ██ /██__  ██ /██__  ██|__  ██__/
+# | ██  \ ██| ██  \ ██| ██  \__/| ██  | ██| ██  \__/| ██  \ ██   | ██
+# | ███████ | ████████|  ██████ | ████████| ██      | ████████   | ██
+# | ██__  ██| ██__  ██ \____  ██| ██__  ██| ██      | ██__  ██   | ██
+# | ██  \ ██| ██  | ██ /██  \ ██| ██  | ██| ██    ██| ██  | ██   | ██
+# | ███████/| ██  | ██|  ██████/| ██  | ██|  ██████/| ██  | ██   | ██
+# |_______/ |__/  |__/ \______/ |__/  |__/ \______/ |__/  |__/   |__/
+# ╒═══ BASHCAT ══════════════════════════════════════════════════════════════════════════════════════╕
+# ├──────────────────────────────────────────────────────────────────────────────────────────────────┤
+# │ >> FILEPATH:       $HOME/.local/bin/bashcat                                                      │
+# │ >> AUTHOR:         DitherZ  /  https://github.com/DitherZ                                        │
+# │ >> DESCRIPTION:    lolcat-style rainbow gradient filter — UTF-8 safe, full arg parity            │
+# │ >> VERSION LOG:    29 Apr — v3.1.0 | Title pill chrome+spread synced to banner SEED/ANGLE/FREQ   │
+# │                                                                                                  │
+# ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+# ════ DEFAULTS ══════════════════════════════════════════════════════════════════════════════════════ #
+
+SPREAD=3.0
+FREQ=0.1
+SEED=$((RANDOM))
+ANGLE=$((RANDOM % 360))
+ANIMATE=0
+DURATION=12
+ASPEED=20.0
+FORCE=0
+INVERT=0
+PRINT_HEADER=0
+ANSI_PREVIEW=0
+EMIT_ENV=0
+
+# ════ PYTHON ENGINE ═════════════════════════════════════════════════════════════════════════════════ #
+
+_PY='
+import sys, re, math
+
+spread       = float(sys.argv[1])
+freq         = float(sys.argv[2])
+seed         = float(sys.argv[3])
+angle_deg    = float(sys.argv[4])
+animate      = int(sys.argv[5])
+frames       = int(sys.argv[6])
+aspeed       = float(sys.argv[7])
+mode         = int(sys.argv[8])
+ansi_preview = int(sys.argv[9])
+
+TAU   = 2 * math.pi
+sin_a = math.sin(math.radians(angle_deg))
+cos_a = math.cos(math.radians(angle_deg))
+
+ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|.)"
+)
+
+def rainbow(i):
+    r = int(math.sin(freq * i)            * 127 + 128)
+    g = int(math.sin(freq * i + TAU/3)   * 127 + 128)
+    b = int(math.sin(freq * i + 2*TAU/3) * 127 + 128)
+    return r, g, b
+
+def colour_ch(ch, r, g, b):
+    if mode == 2:
+        return f"\x1b[48;2;{r};{g};{b}m\x1b[38;2;{255-r};{255-g};{255-b}m{ch}\x1b[0m"
+    else:
+        return f"\x1b[38;2;{r};{g};{b}m{ch}"
+
+def colourise(lines, base_seed):
+    out = []
+    for row, line in enumerate(lines):
+        toks = ANSI_RE.split(line)
+        seqs = ANSI_RE.findall(line)
+        parts = []
+        for k, t in enumerate(toks):
+            parts.append(("t", t))
+            if k < len(seqs):
+                parts.append(("a", seqs[k]))
+        col = 0
+        for kind, chunk in parts:
+            if kind == "a":
+                out.append(chunk)
+            else:
+                for ch in chunk:
+                    i = base_seed + row * sin_a + (col / spread) * cos_a
+                    r, g, b = rainbow(i)
+                    out.append(colour_ch(ch, r, g, b))
+                    col += 1
+        out.append("\x1b[0m\n")
+    return "".join(out)
+
+if hasattr(sys.stdin, "buffer"):
+    raw_lines = sys.stdin.buffer.read().decode("utf-8", errors="replace").splitlines()
+else:
+    raw_lines = sys.stdin.read().splitlines()
+
+if animate:
+    import time
+    sys.stdout.write("\x1b[?25l")
+    sys.stdout.flush()
+    try:
+        for frame in range(frames):
+            rendered = colourise(raw_lines, seed + frame * spread)
+            if frame > 0:
+                sys.stdout.write(f"\x1b[{len(raw_lines)}A\x1b[0J")
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
+            time.sleep(1.0 / aspeed)
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[0m\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+coloured = colourise(raw_lines, seed)
+sys.stdout.write(coloured)
+sys.stdout.flush()
+
+if ansi_preview:
+    sys.stdout.write("\x1b[0m\n\x1b[2m" + "─" * 72 + "  raw ANSI\x1b[0m\n\n")
+    sys.stdout.write(coloured.replace("\x1b", "\\e"))
+    sys.stdout.flush()
+'
+
+# ════ PILL COLOUR HELPERS ═══════════════════════════════════════════════════════════════════════════ #
+
+# _bc_rgb_seq <offset> <fg|bg>
+# Single colour from the runtime gradient at position SEED+offset.
+# Uses runtime FREQ/SEED — rotates with every run. Offset staggers sections.
+_bc_rgb_seq() {
+    python3 -c "
+import math
+freq=$FREQ; i=float($SEED)+float('$1'); TAU=2*math.pi
+r=int(math.sin(freq*i)*127+128)
+g=int(math.sin(freq*i+TAU/3)*127+128)
+b=int(math.sin(freq*i+2*TAU/3)*127+128)
+# Lift dark colours: scale up if luminance is too low
+lum = 0.299*r + 0.587*g + 0.114*b
+if lum < 100:
+    scale = 100.0 / max(lum, 1)
+    r=min(255,int(r*scale)); g=min(255,int(g*scale)); b=min(255,int(b*scale))
+code='38' if '$2'=='fg' else '48'
+print(f'\x1b[{code};2;{r};{g};{b}m', end='')
+"
+}
+
+# _bc_str <mode> <seed> <text> [spread]
+# Per-char rainbow using runtime FREQ/SEED/ANGLE. Optional 4th arg overrides spread (default 3.0).
+# mode: 0=fg  2=invert(bg+dark-fg)
+_bc_str() {
+    local _mode="$1" _seed="$2" _spread="${4:-3.0}"
+    shift 2
+    local _text="$1"; [[ $# -gt 1 ]] && shift  # consume text, ignore leftover spread arg
+    printf '%s' "$_text" | python3 -u -c "$_PY" \
+        "$_spread" "$FREQ" "$SEED" "$ANGLE" "0" "1" "20" "$_mode" "0" \
+        | tr -d '\n' | sed 's/\x1b\[0m$//'
+}
+
+# ════ PILL SYSTEM ═══════════════════════════════════════════════════════════════════════════════════ #
+#
+# Two pill styles:
+#
+# 1. Rainbow title pill (_mk_pill) — BASHCAT header only.
+#    Chrome sampled from runtime SEED/FREQ/ANGLE (same gradient as banner).
+#
+# 2. Grey pills (_GPL / _GPR) — EXAMPLE, OPTIONS, SHELL INTEGRATION.
+#    Fixed grey 48;5;239 BG, grey 38;5;239 wedges, _bc_rgb_seq label colour.
+
+_mk_pill() {
+    # Sample chrome colour from live banner gradient (no seed arg — always uses SEED)
+    local _c _cbg
+    _c=$(_bc_rgb_seq 0 fg)
+    _cbg=$(_bc_rgb_seq 0 bg)
+    _PL="${_c}◢"$'\e[39;1;1:2;3;38;5;239m'"${_cbg}"
+    _PR=$'\e[0m'"${_c}◤"
+    _SPL=$'\e[39;48;5;239m'"${_c}◤"$'\e[0;1;1:2;3;48;5;239m'"${_c}"
+    _SPR=$'\e[0;38;5;239m◤\e[0m'
+}
+
+_init_vars() {
+    RC=$'\e[0m'
+    BOLD=$'\e[1m'
+    DIM=$'\e[2m'
+    ITL=$'\e[3m'
+    RCFX=$'\e[22;23m'
+    _GPL=$'\e[0;38;5;239m◢\e[39;1;1:2;3;48;5;239m '
+    _GPR=$'\e[0;38;5;239m◤\e[0m'
+}
+
+# ════ USAGE ═════════════════════════════════════════════════════════════════════════════════════════ #
+
+usage() {
+    _init_vars
+
+    # ── Banner — runtime SEED+ANGLE randomises each run ──────────────────────
+    printf '%s\n' '' \
+'  /███████   /██████   /██████  /██   /██  /██████   /██████  /████████' \
+' | ██__  ██ /██__  ██ /██__  ██| ██  | ██ /██__  ██ /██__  ██|__  ██__/' \
+' | ██  \ ██| ██  \ ██| ██  \__/| ██  | ██| ██  \__/| ██  \ ██   | ██'   \
+' | ███████ | ████████|  ██████ | ████████| ██      | ████████   | ██'    \
+' | ██__  ██| ██__  ██ \____  ██| ██__  ██| ██      | ██__  ██   | ██'   \
+' | ██  \ ██| ██  | ██ /██  \ ██| ██  | ██| ██    ██| ██  | ██   | ██'   \
+' | ███████/| ██  | ██|  ██████/| ██  | ██|  ██████/| ██  | ██   | ██'   \
+' |_______/ |__/  |__/ \______/ |__/  |__/ \______/ |__/  |__/   |__/'   \
+    | python3 -u -c "$_PY" "3.0" "$FREQ" "$SEED" "$ANGLE" "0" "1" "20" "0" "0"
+
+    # ── Title pill — chrome + subtitle both from live banner gradient ─────────
+    # _mk_pill samples SEED directly (col=0,row=0 of banner = just SEED)
+    # _bc_str subtitle uses spread=0.8 for tight gradient across the short text
+    local _bc_sub _bc_cmd _F
+    _mk_pill
+    _bc_sub=$(_bc_str 0 0 '> A Pure-Bash lolcat Replacement' 2.0)
+    printf '%b\n' "\n${_PL} BASHCAT ${_SPL} ${_bc_sub} ${_SPR}${RC}"
+
+    # ── EXAMPLE pill — grey BG ────────────────────────────────────────────────
+    _F=$(_bc_rgb_seq 50 fg)
+    printf '%b\n' "\n${_GPL}${_F}EXAMPLE ${_GPR} \$ ${_F}${BOLD}bashcat${RCFX} \e[39m[${BOLD}OPTION${RCFX}] <${BOLD}FILE${RCFX}>${RC}"
+
+    # ── OPTIONS pill — grey BG ────────────────────────────────────────────────
+    _F=$(_bc_rgb_seq 90 fg)
+    printf '%b\n' "\n${_GPL}${_F}OPTIONS ${_GPR}"
+    printf '%b\n' \
+        "    ${_F}-F${RC}   <freq>     Wave frequency multiplier  ${DIM}(default: 0.1)${RC}" \
+        "    ${_F}-p${RC}   <spread>   Chars per colour cycle     ${DIM}(default: 3.0)${RC}" \
+        "    ${_F}-S${RC}   <seed>     Hue seed, 0=random         ${DIM}(default: random)${RC}" \
+        "    ${_F}-G${RC}   <angle>    Gradient angle in degrees  ${DIM}(default: random 0-359)${RC}" \
+        "    ${_F}-a${RC}              Animate                    ${DIM}(psychedelic mode)${RC}" \
+        "    ${_F}-d${RC}   <frames>   Animation frame count      ${DIM}(default: 12)${RC}" \
+        "    ${_F}-s${RC}   <fps>      Animation speed in FPS     ${DIM}(default: 20.0)${RC}" \
+        "    ${_F}-i${RC}              Invert colours             ${DIM}(colour on background)${RC}" \
+        "    ${_F}-f${RC}              Force colour" \
+        "    ${_F}-r${RC}              Print ${DIM}==> filename <==${RC} header before each file" \
+        "    ${_F}-A${RC}              ANSI preview: coloured output + raw escape dump" \
+        "   ${_F}--env${RC}            Print eval-able shell definitions" \
+        "    ${_F}-h${RC}              Show this help page"
+
+    # ── SHELL INTEGRATION pill — grey BG ─────────────────────────────────────
+    _F=$(_bc_rgb_seq 20 fg)
+    printf '%b\n' "\n${_GPL}${_F}SHELL INTEGRATION ${_GPR}"
+    printf '%b\n' \
+        "  ${DIM}Add to ~/.zshrc:${RC}  ${BOLD}eval \"\$(bashcat --env)\"${RC}" \
+        "  ${DIM}Foreground:${RC}       $(_bc_str 0 60 '${BASHCAT_FG}text${RESET}')${RC}" \
+        "  ${DIM}Background:${RC}       $(_bc_str 2 60 '${BASHCAT_BG}text${RESET}')${RC}" \
+        "  ${DIM}Pipe example:${RC}     ${ITL}echo -e${RC} \" hello world \" | $(_bc_rgb_seq 0 fg)bashcat${RC}"
+
+    printf '\n'
+    exit 0
+}
+
+# ════ ARG PARSER ════════════════════════════════════════════════════════════════════════════════════ #
+
+FILES=()
+_ARGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --env)  EMIT_ENV=1  ;;
+        --help) usage       ;;
+        *)      _ARGS+=("$arg") ;;
+    esac
+done
+set -- "${_ARGS[@]}"
+
+while getopts ":F:p:S:G:s:d:afirAh" opt; do
+    case $opt in
+        F) FREQ="$OPTARG"          ;;
+        p) SPREAD="$OPTARG"        ;;
+        S) SEED="$OPTARG"          ;;
+        G) ANGLE="$OPTARG"         ;;
+        s) ASPEED="$OPTARG"        ;;
+        d) DURATION="$OPTARG"      ;;
+        a) ANIMATE=1               ;;
+        f) FORCE=1                 ;;
+        i) INVERT=1                ;;
+        r) PRINT_HEADER=1          ;;
+        A) ANSI_PREVIEW=1; FORCE=1 ;;
+        h) usage                   ;;
+        :) printf 'bashcat: -%s requires an argument\n' "$OPTARG" >&2; exit 1 ;;
+        \?) printf 'bashcat: unknown option -%s (try -h)\n' "$OPTARG" >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+FILES=("$@")
+
+# ════ --env EMITTER ═════════════════════════════════════════════════════════════════════════════════ #
+
+if [[ $EMIT_ENV -eq 1 ]]; then
+    _env_rgb=$(python3 -c "
+import math
+freq=$FREQ; i=float($SEED); TAU=2*math.pi
+r=int(math.sin(freq*i)*127+128)
+g=int(math.sin(freq*i+TAU/3)*127+128)
+b=int(math.sin(freq*i+2*TAU/3)*127+128)
+print(r,g,b)
+")
+    read -r _er _eg _eb <<< "$_env_rgb"
+
+    cat <<ENVEOF
+# ── bashcat shell integration ─────────────────────────────────────────────
+RESET=\$'\033[0m'
+
+BASHCAT_FG=\$'\033[38;2;${_er};${_eg};${_eb}m'
+BASHCAT_BG=\$'\033[48;2;${_er};${_eg};${_eb}m'
+
+_PL="\${BASHCAT_FG}◢\e[39;1;1:2;3;38;5;239m\${BASHCAT_BG}"
+_PR="\e[0m\${BASHCAT_FG}◤"
+_SPL="\e[39;48;5;239m\${BASHCAT_FG}◤\e[0;1;1:2;3;48;5;239m\${BASHCAT_FG}"
+_SPR="\e[0;38;5;239m◤\e[0m"
+_GPL="\e[0;38;5;239m◢\e[39;1;1:2;3;48;5;239m \${BASHCAT_FG}"
+_GPR="\e[0;38;5;239m◤\e[0m"
+
+BASHCAT_FG_TEXT() { printf '%s' "\$*" | bashcat -f; }
+BASHCAT_BG_TEXT() { printf '%s' "\$*" | bashcat -f -i; }
+rainbow()         { printf '%s' "\$*" | bashcat -f; }
+bashcat_var()     { printf '%s' "\$*" | bashcat -f; }
+rcat()            { bashcat "\$@"; }
+# ─────────────────────────────────────────────────────────────────────────
+# Usage:
+#   echo -e "\${BASHCAT_FG}text\${RESET}"
+#   echo -e "\${BASHCAT_BG}text\${RESET}"
+#   printf '%s' "text" | bashcat -f        # per-char rainbow FG
+#   printf '%s' "text" | bashcat -f -i     # per-char rainbow BG
+#   rcat myfile.txt
+# ─────────────────────────────────────────────────────────────────────────
+ENVEOF
+    exit 0
+fi
+
+# ════ NO_COLOR / TTY PASSTHROUGH ════════════════════════════════════════════════════════════════════ #
+
+if [[ -n "${NO_COLOR:-}" ]]; then
+    [[ ${#FILES[@]} -gt 0 ]] && cat -- "${FILES[@]}" || cat
+    exit 0
+fi
+if [[ $FORCE -eq 0 && $ANSI_PREVIEW -eq 0 && ! -t 1 ]]; then
+    [[ ${#FILES[@]} -gt 0 ]] && cat -- "${FILES[@]}" || cat
+    exit 0
+fi
+
+# ════ ENTRYPOINT ════════════════════════════════════════════════════════════════════════════════════ #
+
+_MODE=0
+[[ $INVERT -eq 1 ]] && _MODE=2
+
+run_engine() {
+    python3 -u -c "$_PY" \
+        "$SPREAD" "$FREQ" "$SEED" "$ANGLE" \
+        "$ANIMATE" "$DURATION" "$ASPEED" "$_MODE" "$ANSI_PREVIEW"
+}
+
+if [[ ${#FILES[@]} -gt 0 ]]; then
+    for file in "${FILES[@]}"; do
+        if [[ ! -f "$file" ]]; then
+            printf 'bashcat: %s: No such file\n' "$file" >&2
+            continue
+        fi
+        if [[ $PRINT_HEADER -eq 1 ]]; then
+            printf '\033[1;37m==> %s <==\033[0m\n' "$file"
+        fi
+        run_engine < "$file"
+    done
+else
+    run_engine
+fi
+
+printf '\033[0m'
